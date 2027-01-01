@@ -19,7 +19,9 @@ The conversion stage is important because downloaded media can use variable fram
 - Duplicate queue entries are rejected using canonical video identities.
 - Videos already completed in the selected output folder are skipped before entering the queue.
 - Downloads are processed sequentially.
-- Download and conversion progress is shown in the GUI.
+- Queue rows persist video titles once known, falling back to URLs when a title is unavailable.
+- Download and conversion progress is shown globally and per queue row, with `Downloading N%` / `Encoding N%` stage labels.
+- Failed, cancelled, and skipped items can be retried; pending items can be reordered, and the latest Clear can be undone immediately.
 - A target quality of 1080p, 1440p, or 2160p can be selected.
 - If the target is unavailable, the highest usable format is selected.
 - Separate video and audio streams are merged with FFmpeg when appropriate.
@@ -45,7 +47,7 @@ In source mode:
 - `yt-dlp[default]` supplies yt-dlp and `yt-dlp-ejs`.
 - The updater runs pip with `--pre` to try the nightly channel first.
 - If nightly installation fails, the updater tries the stable package.
-- `HandBrakeCLI.exe`, `ffmpeg.exe`, and `resolve_preset.json` are expected beside the source files.
+- `HandBrakeCLI.exe` and `ffmpeg.exe` are expected beside the source files. `assets/resolve_preset.json` is expected in the `assets/` directory.
 
 ### Frozen portable mode
 
@@ -62,20 +64,28 @@ In frozen mode:
 - The updater tries the latest nightly zipapp from `yt-dlp/yt-dlp-nightly-builds`.
 - A candidate package is validated and imported before replacing the active package.
 - The existing or newly downloaded stable zipapp is used if nightly verification fails.
-- HandBrakeCLI, FFmpeg, the preset, the icon, and the detected JavaScript runtime are bundled by the active spec when available.
+- HandBrakeCLI, FFmpeg, the preset, the icon, the detected JavaScript runtime, and the bundled Inter/DM Mono font assets under `assets/fonts/` (including OFL licenses and `PROVENANCE.md`) are bundled by the active spec when available.
 
 ## Repository map
 
 | Path | Responsibility |
 |---|---|
 | `gui_app.py` | CustomTkinter window, queue UI, settings, cancellation, status display, and updater lifecycle. |
+| `ui_theme.py` | Pure Teleprompter theme tokens, geometry, semantic colors, and font role specs (no Tk or filesystem side effects). |
+| `ui_fonts.py` | Bundled-font resolution from the source tree or `sys._MEIPASS`, Windows font registration, and system-fallback selection. |
+| `assets/fonts/` | Bundled Inter v4.1 and DM Mono 1.000 TTFs (DM Mono Medium stands in for the unavailable official Bold), OFL licenses, and `PROVENANCE.md` with upstream URLs and SHA-256. |
 | `downloader.py` | yt-dlp integration, format selection, playlist extraction, media merging, HandBrake execution, GPU detection, history, and cleanup. |
 | `updater.py` | Nightly-first yt-dlp update logic, stable fallback, zipapp validation, import verification, and atomic replacement. |
 | `logger.py` | Append-only local error log plus log reading and clearing helpers. |
-| `resolve_preset.json` | HandBrake preset named `Resolve Ready`. |
+| `assets/resolve_preset.json` | HandBrake preset named `Resolve Ready`. |
 | `requirements.txt` | Runtime and build Python dependencies. |
 | `ResolveReadyDownloader.spec` | Active PyInstaller build definition. |
 | `tests/test_core.py` | Offline unit tests for format selection, updater helpers, downloader flow, and HandBrake behavior. |
+| `tests/test_ui_theme.py` | Pure tests for theme token values, zero radii, font role specs and contrast pairs without creating a Tk root. |
+| `tests/test_ui_fonts.py` | Pure tests for bundled-font path resolution, registration result and fallback behavior. |
+| `doc/UX-DESIGN.md` | Target Teleprompter visual language for the CustomTkinter GUI: tokens, typography, components, states and accessibility. |
+| `doc/UX-AUDIT.md` | Historical pre-restyle GUI appearance evidence and gap register; retains the pre-restyle audit with the post-restyle outcome noted at top. |
+| `doc/UX-RESTYLE-PLAN.md` | Implemented and verified Teleprompter restyle plan, including the approved two-line queue header and verification results. |
 | `doc/` | Project documentation. |
 
 ## Local runtime files

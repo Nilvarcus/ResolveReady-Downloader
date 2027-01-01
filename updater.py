@@ -88,7 +88,7 @@ def _latest_release_tag(repository):
     """Return a repository's latest release tag, or None on network failure."""
     request = urllib.request.Request(
         _repository_api_url(repository),
-        headers={"User-Agent": "ResolveReadyDownloader/1.4"},
+        headers={"User-Agent": "ResolveReadyDownloader/1.0.5"},
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         data = json.loads(response.read().decode('utf-8'))
@@ -102,7 +102,7 @@ def _download_zipapp(download_url, zip_path):
     temporary_path = None
     request = urllib.request.Request(
         download_url,
-        headers={"User-Agent": "ResolveReadyDownloader/1.4"},
+        headers={"User-Agent": "ResolveReadyDownloader/1.0.5"},
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:

@@ -5,7 +5,7 @@
 The application title should include the current version, for example:
 
 ```text
-Resolve-Ready Downloader v1.4
+Resolve-Ready Downloader v1.0.5
 ```
 
 Use the freshly built executable:
@@ -136,6 +136,34 @@ If the history file is malformed, the application preserves an `.invalid` copy, 
 Open the Error Log button in the queue header. Failed rows also expose a warning button with the last captured actionable message.
 
 The GUI processes the queue in a worker thread and sends widget updates through a main-thread event queue. A failed item should transition to `Error` while later pending items continue.
+
+## Queue is lost, duplicated, or will not start
+
+Queue state lives in `queue.json` beside `settings.json` and the executable. To recover from a bad restored queue:
+
+1. Close the app.
+2. Delete or rename `queue.json` (and any `queue.json.invalid*` if desired).
+3. Restart. The app starts empty and recreates the file on the next add.
+
+If `queue.json` was malformed, the app already moved it aside as `queue.json.invalid` (with a numeric suffix if that name existed) and logged the reason to `error.log`. Restored items intentionally skip the download-history check so already-queued work is not silently removed.
+
+## Recovering or reordering queue items
+
+- Failed (`error`), cancelled, and skipped rows show a ⟳ retry button to reset that item to `pending` and resume it when the queue is idle. The header's `Retry failed (N)` button appears only while failed items exist and retries only `error` items.
+- Retry is unavailable for `pending`, `processing`, and `done` rows.
+- After **Clear**, click **Undo** immediately to restore the removed items at their original positions. The undo snapshot is in-memory only and is discarded after the next queue mutation (add, remove, retry, reorder, or another clear) or a restart.
+- Pending rows show ▲/▼ buttons to move them up or down before **Continue**. Non-pending rows cannot be reordered. Reorder changes are saved to `queue.json` and persist across restarts, affecting the order in which pending items are processed.
+
+## Queue stuck on one item
+
+- Click **Skip** to abandon only the current item (shown as orange `Skipped`) and continue with the next pending item.
+- Click **Cancel** to stop the whole queue: the current item becomes `Cancelled`, remaining pending items stay queued, and **Continue** re-enables.
+- Items that make no progress for `stall_timeout_seconds` (default 120, editable only in `settings.json`) are auto-failed with `Stalled — no progress for 120s (auto-skipped).` and the queue moves on.
+- Skip/Cancel/stall are best-effort and take effect at the next yt-dlp progress hook or HandBrake output line. If yt-dlp hangs internally, close the app; the in-flight item is saved as `pending` for the next launch.
+
+## Continue button is disabled
+
+**Continue** is enabled only when the queue is idle and at least one item is `pending`. It is not available while the updater/backend is still preparing or while the queue is already processing. Restored items never start automatically.
 
 ## Cancellation leaves files behind
 

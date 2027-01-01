@@ -1,5 +1,56 @@
 # Changelog
 
+## [1.0.5] - Persistent Queue, Editorial Workflow, Skip & Stall Recovery
+
+Released: 2027-01-01
+
+### 🎨 Teleprompter Visual Restyle
+- **Theme Tokens & Geometry:** Added pure `ui_theme.py` tokens and font roles using black stage surfaces, white type, Nilvarcus Red `#FF2D2D` signal, semantic colors, and square zero-radius geometry with square status markers/rules.
+- **Bundled Typography:** Added `ui_fonts.py` to resolve and register bundled Inter (v4.1 Regular/Bold) and DM Mono (1.000 Regular/Medium) under `assets/fonts/`, with OFL licenses, `PROVENANCE.md`, and system fallbacks. DM Mono has no official Bold face; Medium is used as the closest official stand-in under its upstream filename, with no renaming or synthesis.
+- **Focus & Components:** Restyled the main window, queue rows, panels, inputs, progress bars, switches, scrollbars and dialogs; added 2px red focus outlines that appear only while focused, keeping icon buttons transparent at rest.
+- **Queue Header:** Approved two-line header layout because the full DM Mono status summary (~273px) could not fit beside all actions in one 620px row; `QUEUE` and actions stay on top and the summary sits beneath.
+- **Dialogs:** Restyled Editorial Settings, Warnings, Error Details and Error Log; Warnings and Error Details keep their 560x300 fixed size while the previously clipped Close button is now visible.
+- **Verification:** Added pure `tests/test_ui_theme.py` and `tests/test_ui_fonts.py`; 90 offline tests pass, static hygiene checks pass, source visual inspection covered all main states/dialogs and focus outlines, and a fresh temporary PyInstaller build launched with the bundled fonts.
+
+### 🎬 Editorial Workflow
+- **Editorial Settings Modal:** A compact **Editorial…** button opens a separate modal for filename/folder templates, audio policy, subtitles, original-source retention, and HDR handling, so the main window stays unchanged.
+- **Predictable Output Names:** New downloads render filenames from editor metadata using supported tokens (`{title}`, `{id}`, `{channel}`, `{upload_date}`, `{resolution}`); the default template produces `Title [ID]_Handbraked.mp4`.
+- **Safe Folder Organization:** Optional relative folder templates (for example `{channel}/{upload_date}`) create nested output folders; traversal segments, drive letters, UNC paths, invalid Windows characters, and reserved device names are rejected.
+- **Windows-Safe Naming:** Rendered names replace invalid characters, strip trailing dots/spaces, avoid reserved Windows names, and truncate long titles while keeping the video ID.
+- **Collision Protection:** Existing outputs, originals, and sidecars are never overwritten; numeric suffixes are added automatically.
+- **Working Source Lifecycle:** Downloads use a unique `<name>_source.<ext>` working file. **Keep original** retains it as `<name>_original.<ext>`; otherwise it is removed after success. Failed or cancelled conversions retain the completed source and report its path.
+- **Explicit Audio Policy:** HandBrake now receives explicit audio arguments for **First track, stereo** (default), **First track, preserve channels**, or **All tracks, preserve channels**. Unsupported source layouts fail with an actionable audio error instead of silently downmixing.
+- **HDR / 10-Bit Handling:** HDR/10-bit risk is detected from yt-dlp metadata before download and confirmed with bundled FFmpeg after download. **Preserve original** skips HandBrake and publishes the source as final output; **Transcode with warning** converts normally and records an amber warning.
+- **Opt-In Subtitles:** Manual and auto-generated subtitle tracks can be fetched after finalization, converted to SRT, saved as `<output stem>.<lang>.srt` / `<output stem>.<lang>.auto.srt`, and retried twice on HTTP 429. Subtitle failures warn without failing the video.
+- **Provenance Sidecars:** Every successful output gets atomic `.json` and compact `.txt` source cards with identity, URL, metadata, selected resolution, source format, description, chapters, thumbnail, final output, retained source, mode, encoder, audio mode, subtitle files, warnings, completion timestamp, and HDR risk.
+- **Extended History:** `download_history.json` now records output paths, sidecars, mode, warnings, subtitle files, retained original path, and HDR risk while remaining backward-compatible and deduplicated by identity.
+- **Queue Persistence v2:** Per-item editorial snapshots, warnings, and output metadata persist in `queue.json`; legacy v1 queues adopt default editorial settings and migrate on save.
+- **Warning Visibility:** Completed rows with warnings keep their Done status/counts and gain an amber warning button that lists warnings and retained-source details.
+
+### 💾 Persistent Queue
+- **Auto-Saved Queue:** Every add, remove, clear, and status transition is written atomically to `queue.json` beside `settings.json`.
+- **Startup Restore:** Reopening the app rebuilds queued rows with their saved statuses; in-flight `processing` items restore as `pending` and nothing downloads until **Continue**.
+- **Duplicate Collapse:** Restored identities/URLs are deduplicated and incomplete entries are dropped; malformed files are renamed to `queue.json.invalid` and logged.
+- **Safe Window Close:** Closing mid-download rewrites the active item to `pending`, saves, then aborts; partial `.part` files are cleaned on the next attempt.
+
+### 🔁 Queue Clarity & Retry Pass
+- **Titles on Rows:** Movie titles appear on queue rows as soon as metadata is fetched, falling back to the URL when unknown; titles persist in `queue.json` across restarts.
+- **Per-Row Progress:** The active row shows its own progress bar and throttled percent label (`Downloading 42%`, `Encoding 87%`), while the global status bar keeps detailed speed/ETA.
+- **Row Retry:** Failed, cancelled, and skipped rows gain a `⟳` retry button; a `Retry failed (N)` header button re-queues all failed items and resumes when idle.
+- **Reorder Pending Items:** Pending rows gain `▲`/`▼` buttons to swap one slot in the queue; order is persisted immediately.
+- **Undo Clear:** Clearing completed items snapshots them; the header swaps Clear for Undo so cleared rows can be restored at their original positions.
+- **Queue Summary Counts:** The header count now breaks down statuses, e.g. `7 items · 3 done · 1 failed`.
+
+### ⏯️ Continue, Skip, Cancel
+- **Continue Button:** New queue-header control that starts or resumes pending items; enabled only when idle with pending work.
+- **Skip Button:** Abandons only the current item (orange `Skipped` status) and immediately continues with the next pending item.
+- **Cancel Stops the Queue:** Current item becomes `Cancelled`; remaining pending items stay queued and **Continue** re-enables.
+
+### 🛡️ Stall Recovery
+- **Progress Watchdog:** `stall_timeout_seconds` (default 120, file-editable) auto-fails an item that makes no progress and moves the queue on.
+- **Responsive HandBrake Abort:** HandBrake output is read through a thread/timed queue loop so Cancel/Skip/stall aborts are honored within about a second even when no lines are emitted.
+- **yt-dlp Network Timeouts:** Added `socket_timeout` (20s), `retries` (3), and `fragment_retries` (3) so silent network stalls raise instead of hanging forever.
+
 ## [1.4] - Dependency Stability, Adaptive Quality & Download Protection
 
 Released: 2026-08-18

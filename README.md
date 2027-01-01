@@ -9,10 +9,10 @@ Detailed project documentation is available in [`doc/`](doc/README.md).
 ## ✨ Features
 
 ### Download & Queue
-- **Download Queue System:** Paste multiple links at once (separated by commas, spaces, or newlines) and they're processed sequentially. Each item appears in a scrollable queue with color-coded status indicators (Pending, Processing, Done, Error, Cancelled).
+- **Download Queue System:** Paste multiple links at once (separated by commas, spaces, or newlines) and they're processed sequentially. Each row shows a persisted video title once known (falling back to its URL), a color-coded status, and a per-row progress bar with `Downloading N%` / `Encoding N%` stage labels. Pending rows can be reordered with ▲/▼ before processing. The queue header summarizes item counts, including pending, done, and failed items.
 - **Playlist Support:** Playlist URLs are automatically expanded into individual video downloads — each gets its own queue entry.
 - **Duplicate Detection:** Adding a URL that's already in the queue is flagged with a warning. Videos already recorded as completed in the selected folder's `download_history.json` are skipped before download.
-- **Per-Item Control:** Remove any queue item with the ✕ button, or bulk-clear all completed/error/cancelled items with the "Clear" button.
+- **Per-Item Control:** Remove any non-processing queue item with the ✕ button. Failed, cancelled, and skipped rows show a ⟳ retry button, and the header's `Retry failed (N)` button retries all failed items. The "Clear" button bulk-removes done/error/cancelled/skipped items; immediately afterward, "Undo" restores that clear at the original positions. The undo snapshot is kept in memory only and is discarded after the next queue mutation or restart.
 - **Cancellation:** Abort in-progress downloads at any time via the "Cancel" button — partial files are automatically cleaned up.
 
 ### Transcoding
@@ -25,7 +25,7 @@ Detailed project documentation is available in [`doc/`](doc/README.md).
 - **Crimson Dark Theme:** A polished crimson-on-black UI with card-based layout, custom status dots, and themed widgets.
 - **Paste Button:** Drop clipboard contents into the URL field with one click.
 - **Custom Taskbar Icon:** Branded icon in the Windows taskbar and window title bar.
-- **Progress Tracking:** A visual progress bar tracks both the download and conversion phases in real time.
+- **Progress Tracking:** The global status bar shows download speed and ETA, complemented by each queue row's own progress bar and stage/percent label (`Downloading N%` / `Encoding N%`).
 - **Persistent Settings:** Your output folder and resolution preferences are saved to `settings.json` and restored on the next launch.
 
 ### Auto-Updater
@@ -47,7 +47,7 @@ Detailed project documentation is available in [`doc/`](doc/README.md).
 | `downloader.py` | The core backend logic. Handles yt-dlp interaction, HandBrake CLI dispatch, GPU detection, URL validation, playlist expansion, history logging, and cancellation. |
 | `updater.py` | Nightly-first yt-dlp updater. Checks the nightly channel (at most once per 24h), validates the zipapp, and falls back to a verified stable package when needed. |
 | `logger.py` | Lightweight file-based error logger (`error.log`). Critical for windowed `.exe` builds where `print()` output is swallowed. |
-| `resolve_preset.json` | Custom HandBrake encoding preset ("Resolve Ready"). CFR, H.264, 320kbps AAC stereo, optimized for editing workflows. |
+| `assets/resolve_preset.json` | Custom HandBrake encoding preset ("Resolve Ready"). CFR, H.264, 320kbps AAC stereo, optimized for editing workflows. |
 | `settings.json` | Persisted user settings (output folder, resolution). Created at runtime. |
 | `download_history.json` | Structured log of completed downloads (identity, title, channel, URL, completion time) for the selected output folder. |
 | `HandBrakeCLI.exe` & `ffmpeg.exe` | External command-line utilities used for demuxing, merging, and transcoding. |
@@ -70,7 +70,7 @@ If Deno is installed elsewhere, set `YTDLP_JS_RUNTIME` to the full path of `deno
    pip install -r requirements.txt
    ```
    This installs `yt-dlp` with its default YouTube EJS support. Install Deno separately and ensure it is available on `PATH`.
-3. Verify you have `HandBrakeCLI.exe`, `ffmpeg.exe`, and `resolve_preset.json` in the project root. The app icon (`Nilvarcus-Resolve-Downloader-icon.ico`) is optional — the app runs fine without it.
+3. Verify you have `HandBrakeCLI.exe` and `ffmpeg.exe` in the project root, and `assets/resolve_preset.json` in the `assets/` folder. The app icon (`assets/Nilvarcus-Resolve-Downloader-icon.ico`) is optional — the app runs fine without it.
 4. Launch the application:
    ```bash
    python gui_app.py
@@ -104,7 +104,7 @@ Build a standalone `.exe` using PyInstaller. The command below bundles `HandBrak
 ```bash
 pyinstaller --clean --noconfirm --onedir --windowed \
   --add-data "HandBrakeCLI.exe;." \
-  --add-data "resolve_preset.json;." \
+  --add-data "assets/resolve_preset.json;." \
   --add-data "ffmpeg.exe;." \
   --collect-all customtkinter \
   --exclude-module yt_dlp \
@@ -154,7 +154,7 @@ The active spec automatically bundles the Deno or Node executable found through 
 --add-data "deno.exe;."
 ```
 
-If you have the app icon (`Nilvarcus-Resolve-Downloader-icon.ico`) in the project root, add `--icon "Nilvarcus-Resolve-Downloader-icon.ico"` and `--add-data "Nilvarcus-Resolve-Downloader-icon.ico;."` to the command. The first sets the `.exe` icon; the second bundles it so the app window can display it at runtime.
+If you have the app icon (`assets/Nilvarcus-Resolve-Downloader-icon.ico`), add `--icon "assets/Nilvarcus-Resolve-Downloader-icon.ico"` and `--add-data "assets/Nilvarcus-Resolve-Downloader-icon.ico;."` to the command. The first sets the `.exe` icon; the second bundles it so the app window can display it at runtime.
 
 The active reproducible build definition is `ResolveReadyDownloader.spec`; prefer rebuilding it with:
 

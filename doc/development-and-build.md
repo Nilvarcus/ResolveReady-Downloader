@@ -15,7 +15,7 @@ Install or provide these external runtime assets:
 - Deno 2.3+ is recommended for YouTube extraction.
 - `HandBrakeCLI.exe`.
 - `ffmpeg.exe`.
-- `resolve_preset.json`.
+- `assets/resolve_preset.json` in the `assets/` directory.
 
 Run the source application with:
 
@@ -46,7 +46,12 @@ The tests cover:
 - Nightly updater endpoint and pip flag behavior.
 - Zipapp validation.
 - Final downloaded filepath handoff.
+- Queue title persistence and legacy loading with `title: null`.
+- Title and stage callback ordering (`title` once, then `download` before `encode`).
 - HandBrake process output and cleanup.
+- Pure Teleprompter theme tokens, zero radii, font role specs and contrast pairs (`tests/test_ui_theme.py`).
+- Bundled-font path resolution, registration result and fallback behavior (`tests/test_ui_fonts.py`).
+- Queue persistence, editorial workflow, and UI font/theme helpers covered by the full offline suite (90 tests).
 
 Live YouTube tests are intentionally separate because they depend on network state, upstream client behavior, runtime setup, and potentially large media files.
 
@@ -77,12 +82,13 @@ Use the exact executable from the fresh build. Older release folders and stale r
 The executable folder contains:
 
 - The application executable.
-- Python runtime and packaged application modules.
+- Python runtime and packaged application modules, including the pure `ui_theme.py` and `ui_fonts.py` helper modules.
 - CustomTkinter assets.
+- Bundled Inter and DM Mono fonts under `assets/fonts/` (DM Mono Medium as the closest official stand-in because DM Mono has no Bold face), their OFL license files, and `PROVENANCE.md`.
 - `HandBrakeCLI.exe`.
 - `ffmpeg.exe`.
-- `resolve_preset.json`.
-- The application icon.
+- `assets/resolve_preset.json`.
+- The application icon from `assets/`.
 - Deno or Node when found by the spec at build time.
 
 The build does not package yt-dlp directly. The updater downloads `yt-dlp.zip` beside the executable so yt-dlp can change independently of the main application.

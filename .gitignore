@@ -21,6 +21,8 @@ __pycache__/
 error.log
 settings.json
 download_history.json
+queue.json
+queue.json.invalid*
 .ytdlp_last_check
 .ytdlp_last_check_v2
 .ytdlp_last_check_v3
@@ -32,14 +34,12 @@ AGENTS.md
 YouTubeDownloader.spec
 ResolveReadyDownloader.spec
 test_frozen.py
-Nilvarcus-Resolve-Downloader-icon.png
-Nilvarcus-Resolve-Downloader-icon.ico
+assets/Nilvarcus-Resolve-Downloader-icon.ico
+assets/Nilvarcus-Resolve-Downloader-icon.png
 
 # ── Release artifacts ───────────────────────────────────────────────────────
-# Bundled release builds and stray files; the repo only holds source files.
-Nilvarcus-Resolve-Ready-Downloader-*-release/
-Nilvarcus-Resolve-Ready-Downloader-*-release.zip
-nul
+# Bundled release builds; the repo only holds source files.
+releases/
 
 # ── OS / editor cruft ────────────────────────────────────────────────────────
 Thumbs.db

@@ -65,6 +65,8 @@ Fallback clients are tried only for relevant HTTP 403 or format-availability fai
 
 The fallback is not a guarantee that every video is downloadable. YouTube may require a browser session, cookies, or a PO token. JavaScript challenge solving and PO-token authorization are separate concerns.
 
+Optional `title_callback(title)` is invoked once after metadata inspection succeeds with the discovered video title. Optional `stage_callback(stage)` receives `download` before yt-dlp download/merge starts and `encode` before HandBrake conversion begins.
+
 ## 6. yt-dlp download and FFmpeg merge
 
 The downloader passes yt-dlp:

@@ -23,11 +23,39 @@ The runtime is used by yt-dlp's EJS challenge solver. It is not the same as FFmp
 ```json
 {
     "output_dir": "C:\\Videos",
-    "resolution": "1080p"
+    "resolution": "1080p",
+    "stall_timeout_seconds": 120
 }
 ```
 
-The GUI writes this file when the output folder or resolution changes.
+`stall_timeout_seconds` is optional and defaults to `120` when absent or invalid. It has no GUI control: edit `settings.json` while the app is closed to change how long an item may go without progress before the stall watchdog auto-fails it. The GUI writes this file when the output folder or resolution changes, preserving the stall timeout.
+
+## Persistent queue
+
+`queue.json` stores the auto-saved queue beside `settings.json`:
+
+```json
+{
+    "version": 1,
+    "saved_at": "2026-08-22T10:00:00+00:00",
+    "items": [
+        {
+            "url": "https://example.com/video",
+            "identity": "youtube:VIDEO_ID",
+            "title": "Example Video",
+            "resolution": "1080p",
+            "output_dir": "C:\\Videos",
+            "status": "pending",
+            "last_error": null,
+            "added_at": "2026-08-22T09:59:00+00:00"
+        }
+    ]
+}
+```
+
+Every queue mutation and status change rewrites the file atomically. `title` is optional and may be `null` when unknown or when loading a legacy entry. Titles are filled in and saved after metadata inspection succeeds. Queue order is reflected by the `items` array order; reordering pending rows rewrites the array in the new order. Valid statuses are `pending`, `done`, `error`, `cancelled`, and `skipped`; a saved `processing` or unknown status loads as `pending`. Duplicate identities or URLs collapse to the first entry, entries missing `url` or `identity` are dropped, and missing `resolution`/`output_dir` fall back to current settings. Malformed files are renamed to `queue.json.invalid` (with a numeric suffix if needed) and the app starts with an empty queue.
+
+Restored items are shown immediately even before the updater/backend is ready, but they do not download until **Continue** is pressed.
 
 ## Download history
 
@@ -94,6 +122,7 @@ Expected writable files beside the executable include:
 ```text
 yt-dlp.zip
 settings.json
+queue.json
 download_history.json
 error.log
 .ytdlp_last_check_v3

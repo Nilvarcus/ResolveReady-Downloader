@@ -8,6 +8,7 @@ import datetime
 import getpass
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ from urllib.parse import parse_qsl, parse_qs, quote, unquote, urlencode, urlspli
 
 import yt_dlp
 
+import editorial
 import logger
 
 # ==============================================================================
@@ -358,9 +360,15 @@ def _write_history_unlocked(output_dir, records):
                 pass
 
 
-def record_completed_download(url, output_dir, info=None):
-    """Record a successful download/conversion exactly once."""
+def record_completed_download(url, output_dir, info=None, details=None):
+    """Record a successful download/conversion exactly once.
+
+    ``details`` may carry the editorial workflow fields (output path, sidecars,
+    mode, warnings, subtitle files, retained original, HDR risk). Existing
+    legacy history records remain valid and deduplicate by identity.
+    """
     info = info or {}
+    details = details or {}
     video_url = info.get('webpage_url') or url
     record = {
         "identity": get_download_identity(video_url, info),
@@ -370,6 +378,16 @@ def record_completed_download(url, output_dir, info=None):
         "status": "completed",
         "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    for field in ("output_path", "sidecar_json", "sidecar_txt", "mode",
+                  "warnings", "subtitle_files", "original_path", "hdr_risk"):
+        if field in details:
+            value = details.get(field)
+            if field == "warnings" or field == "subtitle_files":
+                record[field] = [str(item) for item in (value or [])]
+            elif field == "hdr_risk":
+                record[field] = bool(value)
+            else:
+                record[field] = value
     with _HISTORY_LOCK:
         records = _load_history_unlocked(output_dir)
         if any(_history_record_identity(existing) == record["identity"] for existing in records):
@@ -517,7 +535,9 @@ def extract_playlist_entries(url):
 
 def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None,
                              progress_bar_callback=None, cancel_event=None,
-                             use_nvenc=None):
+                             use_nvenc=None, output_base=None, delete_source=True,
+                             audio_mode=editorial.AUDIO_MODE_FIRST_STEREO,
+                             audio_args=None, details=None):
     """
     Converts a single video file using HandBrake CLI.
 
@@ -525,11 +545,22 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
     If use_nvenc is False, x264 (software) is used.
     If use_nvenc is None, the encoder is auto-detected.
 
+    ``output_base`` overrides the source basename for the output name.
+    ``delete_source`` controls whether the source is removed on success (the
+    downloader manages retention itself). ``audio_args`` supplies explicit
+    HandBrake audio policy arguments. ``details`` (optional dict) receives the
+    final ``output_path``, ``encoder``, ``error``, and ``cancelled`` fields.
+
     Returns True on success, False on failure or cancellation.
     """
+    if details is None:
+        details = {}
+
     if not os.path.exists(HANDBRAKE_CLI_PATH) or not os.path.exists(HANDBRAKE_PRESET_FILE):
+        message = "ERROR: HandBrakeCLI.exe or resolve_preset.json could not be found."
+        details["error"] = message
         if progress_callback:
-            progress_callback("ERROR: HandBrakeCLI.exe or resolve_preset.json could not be found.")
+            progress_callback(message)
         return False
 
     # Auto-detect encoder if not explicitly specified
@@ -542,18 +573,30 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
 
     os.makedirs(output_dir, exist_ok=True)
 
-    base_filename = os.path.splitext(os.path.basename(source_filepath))[0]
+    if audio_args is None:
+        try:
+            audio_args = editorial.build_handbrake_audio_args(audio_mode)
+        except editorial.AudioLayoutError as exc:
+            message = f"ERROR: {exc}"
+            details["error"] = message
+            if progress_callback:
+                progress_callback(message)
+            return False
+
+    base_filename = output_base or os.path.splitext(os.path.basename(source_filepath))[0]
 
     # ---- Output collision handling ----
-    # If the target file already exists, append a number to avoid overwriting.
-    output_filepath = os.path.join(output_dir, f"{base_filename}_Handbraked.mp4")
-    if os.path.exists(output_filepath):
-        counter = 1
-        while os.path.exists(os.path.join(output_dir, f"{base_filename}_Handbraked_{counter}.mp4")):
-            counter += 1
-        output_filepath = os.path.join(output_dir, f"{base_filename}_Handbraked_{counter}.mp4")
+    # If the target file (or its sidecars) already exists, append a number.
+    output_filepath = editorial.reserve_unique_path(
+        output_dir,
+        f"{base_filename}_Handbraked.mp4",
+        check_sidecars=True,
+    )
+    if os.path.basename(output_filepath) != f"{base_filename}_Handbraked.mp4":
         if progress_callback:
-            progress_callback(f"Output file exists — saving as {os.path.basename(output_filepath)}")
+            progress_callback(
+                f"Output file exists — saving as {os.path.basename(output_filepath)}"
+            )
 
     command = [
         HANDBRAKE_CLI_PATH,
@@ -563,6 +606,7 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
         "-Z", HANDBRAKE_PRESET_NAME,
         "--encoder", encoder_name,
     ]
+    command.extend(audio_args)
 
     try:
         process = subprocess.Popen(
@@ -576,6 +620,7 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
         )
     except OSError as exc:
         message = f"ERROR: Could not start HandBrakeCLI: {exc}"
+        details["error"] = message
         if progress_callback:
             progress_callback(message)
         logger.log_exception("HandBrake process startup failed")
@@ -583,10 +628,31 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
 
     cancelled = False
     output_error = None
+    line_queue = queue.Queue()
+    read_errors = []
+
+    def _read_output():
+        try:
+            for line in iter(process.stdout.readline, ''):
+                line_queue.put(line)
+        except Exception as exc:
+            read_errors.append(exc)
+        finally:
+            line_queue.put(None)
+
+    reader_thread = threading.Thread(target=_read_output, daemon=True)
+    reader_thread.start()
+
     try:
-        for line in iter(process.stdout.readline, ''):
+        while True:
             if cancel_event and cancel_event.is_set():
                 cancelled = True
+                break
+            try:
+                line = line_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            if line is None:
                 break
 
             if "Encoding: task" in line:
@@ -606,6 +672,8 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
             process.stdout.close()
         except Exception:
             pass
+    if read_errors and not cancelled and not output_error:
+        output_error = read_errors[0]
 
     if cancelled or output_error:
         try:
@@ -618,10 +686,13 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
             except Exception:
                 pass
         if output_error:
+            message = f"ERROR: Could not read HandBrake output: {output_error}"
+            details["error"] = message
             if progress_callback:
-                progress_callback(f"ERROR: Could not read HandBrake output: {output_error}")
+                progress_callback(message)
             logger.log_exception("HandBrake output processing failed")
         else:
+            details["cancelled"] = True
             if progress_callback:
                 progress_callback("Conversion cancelled.")
         try:
@@ -634,19 +705,25 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
     return_code = process.wait()
 
     if return_code == 0 and os.path.exists(output_filepath):
+        details["output_path"] = output_filepath
+        details["encoder"] = encoder_name
+        details["error"] = None
+        details["cancelled"] = False
         if progress_callback:
             progress_callback("Successfully encoded! File saved safely.")
-        try:
-            os.remove(source_filepath)
-        except OSError as exc:
-            if progress_callback:
-                progress_callback(f"WARNING: Failed to delete original file '{source_filepath}'. {exc}")
-            logger.log(f"Failed to delete source file after conversion: {exc}")
+        if delete_source:
+            try:
+                os.remove(source_filepath)
+            except OSError as exc:
+                if progress_callback:
+                    progress_callback(f"WARNING: Failed to delete original file '{source_filepath}'. {exc}")
+                logger.log(f"Failed to delete source file after conversion: {exc}")
         return True
 
     if progress_callback:
         progress_callback(f"Encoding failed. HandBrake exited with error code {return_code}.")
     logger.log(f"HandBrake encoding failed (code {return_code}) for {source_filepath}")
+    details["error"] = f"HandBrake exited with error code {return_code}"
     try:
         if os.path.exists(output_filepath):
             os.remove(output_filepath)
@@ -666,26 +743,61 @@ def run_handbrake_conversion(source_filepath, output_dir, progress_callback=None
             progress_bar_callback,
             cancel_event,
             use_nvenc=False,
+            output_base=output_base,
+            delete_source=delete_source,
+            audio_mode=audio_mode,
+            audio_args=audio_args,
+            details=details,
         )
     return False
 
-
 def download_youtube_video(url, output_dir, resolution="1080p",
                            progress_callback=None, progress_bar_callback=None,
-                           cancel_event=None):
+                           cancel_event=None, title_callback=None,
+                           stage_callback=None, editorial_options=None,
+                           outcome_callback=None):
     """
-    Downloads a video using yt-dlp and hands it to Handbrake.
+    Downloads a video using yt-dlp, applies editorial naming/organization,
+    detects HDR/10-bit risk, converts to Resolve-Ready H.264 unless HDR is
+    preserved, fetches opted-in subtitles, writes provenance sidecars, and
+    records history.
 
-    A cancel_event (threading.Event) can be passed to allow cancellation.
-    When set, the download/conversion is aborted as soon as possible.
-
-    Returns True on full success (download + conversion), False on failure or
-    cancellation.
+    Returns True on full success, False on failure or cancellation. An optional
+    ``outcome_callback`` receives a dict describing the result/warnings/paths.
     """
+    settings = editorial.sanitize_editorial_settings(editorial_options or {})
+    outcome = {
+        "success": False,
+        "mode": None,
+        "output_path": None,
+        "original_path": None,
+        "sidecar_json": None,
+        "sidecar_txt": None,
+        "warnings": [],
+        "subtitle_files": [],
+        "hdr_risk": False,
+        "encoder": None,
+        "audio_mode": settings["audio_mode"],
+        "subtitle_unavailable": False,
+        "error": None,
+    }
+    warnings = outcome["warnings"]
+    subtitle_files = outcome["subtitle_files"]
+
+    def _emit_outcome():
+        if outcome_callback:
+            try:
+                outcome_callback(dict(outcome))
+            except Exception:
+                logger.log_exception("outcome_callback failed")
+
     # ---- URL validation ----
     if not is_valid_url(url):
+        message = "ERROR: Please enter a valid URL (must start with http:// or https://)."
+        outcome["error"] = message
         if progress_callback:
-            progress_callback("ERROR: Please enter a valid URL (must start with http:// or https://).")
+            progress_callback(message)
+        _emit_outcome()
         return False
 
     def ytdlp_progress_hook(d):
@@ -724,9 +836,11 @@ def download_youtube_video(url, output_dir, resolution="1080p",
 
     if not os.path.isfile(FFMPEG_PATH):
         message = f"ERROR: FFmpeg was not found at {FFMPEG_PATH}."
+        outcome["error"] = message
         if progress_callback:
             progress_callback(message)
         logger.log(message)
+        _emit_outcome()
         return False
 
     js_runtime = _find_js_runtime()
@@ -748,6 +862,9 @@ def download_youtube_video(url, output_dir, resolution="1080p",
         'quiet': True,
         'no_color': True,
         'no_warnings': False,
+        'socket_timeout': 20,
+        'retries': 3,
+        'fragment_retries': 3,
     }
     if js_runtime:
         base_options['js_runtimes'] = {
@@ -757,7 +874,14 @@ def download_youtube_video(url, output_dir, resolution="1080p",
     info = None
     download_info = None
     selected_height = None
+    title_reported = False
     diagnostics = []
+    rendered_base = None
+    final_dir = output_dir
+    template_meta = {}
+    working_stem = None
+    metadata_risk = False
+    selected_format_selector = None
     try:
         # Inspect formats first. This avoids repeatedly guessing selectors and
         # lets the app report a real fallback height.
@@ -804,14 +928,41 @@ def download_youtube_video(url, output_dir, resolution="1080p",
 
                 with yt_dlp.YoutubeDL(metadata_options) as metadata_ydl:
                     info = metadata_ydl.extract_info(url, download=False)
+                if title_callback and not title_reported and isinstance(info, dict):
+                    title = info.get('title')
+                    if title:
+                        title_callback(str(title))
+                        title_reported = True
                 format_selector, selected_height = _select_format(
                     info,
                     target_height,
                     prefer_combined=prefer_combined,
                 )
+                selected_format_selector = format_selector
+
+                # Render editorial naming from fetched metadata before download.
+                template_meta = editorial.metadata_for_template(
+                    info, url, resolution, selected_height
+                )
+                rendered_base = editorial.render_base_name(
+                    settings['filename_template'], template_meta
+                )
+                try:
+                    folder_relative = editorial.render_folder(
+                        settings['folder_template'], template_meta
+                    )
+                except ValueError:
+                    folder_relative = ""
+                final_dir = os.path.join(output_dir, *folder_relative.split('/')) if folder_relative else output_dir
+                os.makedirs(final_dir, exist_ok=True)
+                working_stem = _unique_working_stem(final_dir, rendered_base)
+                metadata_risk = editorial.metadata_hdr_risk(
+                    info, format_selector.split('+')[0]
+                )
 
                 download_options = dict(base_options)
                 download_options.update({
+                    'outtmpl': os.path.join(final_dir, working_stem + ".%(ext)s"),
                     'format': format_selector,
                     'logger': _YtDlpLogger(
                         progress_callback,
@@ -824,6 +975,8 @@ def download_youtube_video(url, output_dir, resolution="1080p",
 
                 if progress_callback:
                     progress_callback(f"Downloading selected format {format_selector}...")
+                if stage_callback:
+                    stage_callback('download')
                 with yt_dlp.YoutubeDL(download_options) as download_ydl:
                     download_info = download_ydl.extract_info(url, download=True)
                 diagnostics.extend(attempt_diagnostics)
@@ -838,7 +991,7 @@ def download_youtube_video(url, output_dir, resolution="1080p",
                 is_last_attempt = attempt_number == len(client_attempts) - 1
                 if is_last_attempt or not (_is_403_error(error_text) or _is_format_error(error_text)):
                     raise
-                _cleanup_partial_files(output_dir, info)
+                _cleanup_partial_files(final_dir, info)
                 if progress_callback:
                     if _is_403_error(error_text):
                         progress_callback(
@@ -855,18 +1008,21 @@ def download_youtube_video(url, output_dir, resolution="1080p",
         if selected_height and selected_height != target_height and progress_callback:
             if selected_height < target_height:
                 progress_callback(
-                    f"Requested {target_height}p unavailable — using {selected_height}p."
+                    f"Requested {target_height}p unavailable \u2014 using {selected_height}p."
                 )
             else:
                 progress_callback(
-                    f"No format up to {target_height}p available — using {selected_height}p."
+                    f"No format up to {target_height}p available \u2014 using {selected_height}p."
                 )
 
     except DownloadCancelled:
+        message = "Download cancelled."
+        outcome["error"] = message
         if progress_callback:
-            progress_callback("Download cancelled.")
+            progress_callback(message)
         # Clean up partial download files
-        _cleanup_partial_files(output_dir, info)
+        _cleanup_partial_files(final_dir, info)
+        _emit_outcome()
         return False
     except Exception as e:
         error_text = str(e)
@@ -891,6 +1047,7 @@ def download_youtube_video(url, output_dir, resolution="1080p",
             message = error_text
         else:
             message = f"ERROR: Download failed: {e}"
+        outcome["error"] = message
         if progress_callback:
             progress_callback(message)
         if diagnostics:
@@ -899,13 +1056,17 @@ def download_youtube_video(url, output_dir, resolution="1080p",
                 "\n".join(diagnostics[-20:]),
             ))
         logger.log_exception(f"download_youtube_video error for {url}")
-        _cleanup_partial_files(output_dir, info)
+        _cleanup_partial_files(final_dir, info)
+        _emit_outcome()
         return False
 
     # ---- Check for cancellation before starting conversion ----
     if cancel_event and cancel_event.is_set():
+        message = "Cancelled before conversion started."
+        outcome["error"] = message
         if progress_callback:
-            progress_callback("Cancelled before conversion started.")
+            progress_callback(message)
+        _emit_outcome()
         return False
 
     # Run HandBrake after yt-dlp has fully closed its context. Prefer yt-dlp's
@@ -926,27 +1087,263 @@ def download_youtube_video(url, output_dir, resolution="1080p",
                 filepath = candidate
                 break
 
-    if filepath and os.path.exists(filepath):
-        success = run_handbrake_conversion(
-            filepath, output_dir, progress_callback,
-            progress_bar_callback, cancel_event
-        )
-        if not success:
-            return False
-
-        try:
-            record_completed_download(url, output_dir, info)
-        except Exception:
-            logger.log_exception(f"Failed to record completed download for {url}")
-    else:
+    if not filepath or not os.path.exists(filepath):
         message = (
             "ERROR: yt-dlp completed, but did not report the final merged file. "
             "Check that FFmpeg is available and retry."
         )
+        outcome["error"] = message
         if progress_callback:
             progress_callback(message)
         logger.log(message)
+        _emit_outcome()
         return False
+
+    if not rendered_base:
+        template_meta = editorial.metadata_for_template(
+            info, url, resolution, selected_height
+        )
+        rendered_base = editorial.render_base_name(
+            settings['filename_template'], template_meta
+        )
+        final_dir = output_dir
+        os.makedirs(final_dir, exist_ok=True)
+
+    # Move/rename the raw download into its unique working-source name.
+    source_extension = os.path.splitext(filepath)[1] or ".mp4"
+    expected_prefix = (working_stem or f"{rendered_base}_source") + "."
+    same_location = (
+        os.path.dirname(os.path.abspath(filepath)) == os.path.abspath(final_dir)
+        and os.path.basename(filepath).startswith(expected_prefix)
+    )
+    if same_location:
+        source_path = filepath
+    else:
+        source_path = editorial.reserve_working_source_path(
+            final_dir, rendered_base, source_extension
+        )
+        try:
+            shutil.move(filepath, source_path)
+        except Exception as exc:
+            message = f"ERROR: Could not prepare downloaded source file: {exc}"
+            outcome["error"] = message
+            if progress_callback:
+                progress_callback(message)
+            logger.log_exception("Failed to move downloaded source into working path")
+            _cleanup_partial_files(final_dir, info)
+            _emit_outcome()
+            return False
+
+    # Probe the downloaded file with bundled FFmpeg for HDR/10-bit and audio.
+    probe = editorial.probe_media(source_path, FFMPEG_PATH)
+    hdr_risk = editorial.combine_hdr_risk(metadata_risk, probe.get("hdr_risk"))
+    outcome["hdr_risk"] = bool(hdr_risk)
+    audio_layouts = probe.get("audio_layouts") or []
+
+    mode = "transcoded"
+    encoder = None
+    original_path = None
+    final_output_path = None
+    hdr_preserved = bool(hdr_risk and settings["hdr_policy"] == editorial.HDR_POLICY_PRESERVE)
+
+    if hdr_preserved:
+        # Publish the raw source as the final output; skip HandBrake entirely.
+        extension = os.path.splitext(source_path)[1] or source_extension
+        final_output_path = editorial.reserve_unique_path(
+            final_dir, f"{rendered_base}{extension}", check_sidecars=True
+        )
+        try:
+            shutil.move(source_path, final_output_path)
+        except Exception as exc:
+            message = f"ERROR: Could not publish preserved HDR source: {exc}"
+            outcome["error"] = message
+            if progress_callback:
+                progress_callback(message)
+            logger.log_exception("Failed to publish HDR-preserved source")
+            _emit_outcome()
+            return False
+        mode = "hdr_preserved"
+        warnings.append(
+            "HDR/10-bit source preserved \u2014 conversion skipped; "
+            "output is not Resolve-Ready."
+        )
+        if progress_callback:
+            progress_callback("HDR/10-bit source preserved \u2014 conversion skipped.")
+    else:
+        audio_args = None
+        try:
+            audio_args = editorial.build_handbrake_audio_args(
+                settings["audio_mode"], audio_layouts
+            )
+        except editorial.AudioLayoutError as exc:
+            retained = _retain_source_as_original(source_path, final_dir, rendered_base)
+            original_path = retained
+            outcome["original_path"] = retained
+            message = f"ERROR: {exc}"
+            if retained:
+                message += f" Source retained at {retained}."
+            outcome["error"] = message
+            if progress_callback:
+                progress_callback(message)
+            _emit_outcome()
+            return False
+
+        if hdr_risk and settings["hdr_policy"] == editorial.HDR_POLICY_TRANSCODE_WARN:
+            warnings.append(
+                "HDR/10-bit source detected; 8-bit H.264 output may have lost "
+                "HDR/10-bit information."
+            )
+
+        if stage_callback:
+            stage_callback('encode')
+        conversion_details = {}
+        success = run_handbrake_conversion(
+            source_path,
+            final_dir,
+            progress_callback,
+            progress_bar_callback,
+            cancel_event,
+            output_base=rendered_base,
+            delete_source=False,
+            audio_mode=settings["audio_mode"],
+            audio_args=audio_args,
+            details=conversion_details,
+        )
+        if not success:
+            retained = None
+            if os.path.exists(source_path):
+                retained = _retain_source_as_original(
+                    source_path, final_dir, rendered_base
+                )
+            original_path = retained
+            outcome["original_path"] = retained
+            cancelled = bool(conversion_details.get("cancelled")) or bool(
+                cancel_event and cancel_event.is_set()
+            )
+            if cancelled:
+                message = "Conversion cancelled."
+                if retained:
+                    message += f" Source retained at {retained}."
+            else:
+                error_detail = conversion_details.get("error") or "unknown encoding error"
+                message = f"ERROR: Conversion failed ({error_detail})."
+                if retained:
+                    message += f" Source retained at {retained}."
+            outcome["error"] = message
+            if progress_callback:
+                progress_callback(message)
+            _emit_outcome()
+            return False
+
+        final_output_path = conversion_details.get("output_path")
+        if not final_output_path:
+            final_output_path = editorial.reserve_unique_path(
+                final_dir, f"{rendered_base}_Handbraked.mp4", check_sidecars=True
+            )
+        encoder = conversion_details.get("encoder") or "x264"
+        mode = "transcoded"
+
+        # Finalize working source: keep as _original or delete.
+        if settings["keep_original"] and os.path.exists(source_path):
+            retained = _retain_source_as_original(source_path, final_dir, rendered_base)
+            if retained:
+                original_path = retained
+            else:
+                warnings.append("Could not retain the original source file.")
+                logger.log(f"Failed to retain source file: {source_path}")
+        elif os.path.exists(source_path):
+            try:
+                os.remove(source_path)
+            except OSError as exc:
+                warnings.append(f"Could not remove working source file: {exc}")
+                logger.log(f"Failed to remove working source '{source_path}': {exc}")
+
+    outcome["output_path"] = final_output_path
+    outcome["original_path"] = original_path
+    outcome["mode"] = mode
+    outcome["encoder"] = encoder
+
+    # ---- Opt-in subtitle pass after the video is finalized ----
+    if settings.get("download_subtitles"):
+        output_stem = os.path.splitext(final_output_path)[0]
+        fetched_files, subtitle_warnings = editorial.download_subtitles(
+            info, output_stem, settings
+        )
+        subtitle_files.extend(fetched_files)
+        if subtitle_warnings:
+            warnings.extend(subtitle_warnings)
+            outcome["subtitle_unavailable"] = True
+
+    # ---- Provenance sidecars (independent best-effort atomic writes) ----
+    completion_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    chapters = info.get('chapters') if isinstance(info, dict) else None
+    sidecar_record = {
+        "identity": get_download_identity(url, info),
+        "source_url": (info or {}).get('webpage_url') or url,
+        "title": (info or {}).get('title') or template_meta.get('title') or '',
+        "channel": (
+            (info or {}).get('uploader')
+            or (info or {}).get('channel')
+            or template_meta.get('channel')
+            or ''
+        ),
+        "upload_date": (info or {}).get('upload_date') or template_meta.get('upload_date'),
+        "duration": (info or {}).get('duration'),
+        "selected_resolution": (
+            template_meta.get('resolution')
+            or editorial.resolution_token(resolution, selected_height)
+        ),
+        "source_format": (
+            (info or {}).get('format_id')
+            or selected_format_selector
+            or (info or {}).get('ext')
+        ),
+        "description": (info or {}).get('description') or '',
+        "chapters": chapters or [],
+        "thumbnail_url": (info or {}).get('thumbnail'),
+        "final_output_path": final_output_path,
+        "retained_original_path": original_path,
+        "mode": mode,
+        "encoder": encoder,
+        "audio_mode": settings["audio_mode"],
+        "subtitle_files": list(subtitle_files),
+        "warnings": list(warnings),
+        "completion_timestamp": completion_timestamp,
+        "hdr_risk": bool(hdr_risk),
+    }
+    json_path, txt_path, sidecar_warnings = editorial.write_sidecars(
+        final_output_path, sidecar_record
+    )
+    outcome["sidecar_json"] = json_path
+    outcome["sidecar_txt"] = txt_path
+    if sidecar_warnings:
+        warnings.extend(sidecar_warnings)
+
+    # ---- History (independent best-effort atomic write) ----
+    try:
+        record_completed_download(
+            url,
+            output_dir,
+            info,
+            details={
+                "output_path": final_output_path,
+                "sidecar_json": json_path,
+                "sidecar_txt": txt_path,
+                "mode": mode,
+                "warnings": list(warnings),
+                "subtitle_files": list(subtitle_files),
+                "original_path": original_path,
+                "hdr_risk": bool(hdr_risk),
+            },
+        )
+    except Exception as exc:
+        warning = f"Could not update download history: {exc}"
+        warnings.append(warning)
+        logger.log_exception(f"Failed to record completed download for {url}")
+
+    outcome["success"] = True
+    outcome["error"] = None
+    _emit_outcome()
 
     if progress_callback:
         progress_callback("All Tasks Completed Successfully!")
@@ -954,10 +1351,44 @@ def download_youtube_video(url, output_dir, resolution="1080p",
         progress_bar_callback(1.0)
     return True
 
+def _unique_working_stem(directory, base_name):
+    """Return a not-yet-used working-source stem under ``directory``."""
+    stem = f"{base_name}_source"
+    counter = 1
+    try:
+        existing = os.listdir(directory)
+    except OSError:
+        existing = []
+    while any(
+        name.startswith(stem + ".") or name.startswith(stem + "_")
+        for name in existing
+    ):
+        counter += 1
+        stem = f"{base_name}_source_{counter}"
+    return stem
 
-# ==============================================================================
-# HELPERS
-# ==============================================================================
+
+def _retain_source_as_original(source_path, final_dir, base_name):
+    """Move a completed working source to ``<base>_original.<ext>``.
+
+    Never overwrites an existing original; adds a numeric suffix if needed.
+    Returns the retained path, or None if the move failed.
+    """
+    if not source_path or not os.path.isfile(source_path):
+        return None
+    extension = os.path.splitext(source_path)[1] or ".mp4"
+    target = editorial.reserve_unique_path(
+        final_dir, f"{base_name}_original{extension}", check_sidecars=False
+    )
+    try:
+        if os.path.abspath(source_path) == os.path.abspath(target):
+            return target
+        shutil.move(source_path, target)
+        return target
+    except Exception as exc:
+        logger.log(f"Failed to retain source '{source_path}' as '{target}': {exc}")
+        return None
+
 
 def _cleanup_partial_files(output_dir, info):
     """
